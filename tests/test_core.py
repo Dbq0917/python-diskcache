@@ -320,6 +320,80 @@ def test_get_expired_fast_path(cache):
     assert cache.get(0) is None
 
 
+def test_get_expired_fast_path_removes_row(cache):
+    assert cache.set(0, 0, expire=0.001)
+    time.sleep(0.01)
+    assert cache.get(0) is None
+    assert len(cache) == 0
+    assert len(cache.check()) == 0
+
+
+def test_get_expired_removes_file(cache):
+    volume = cache.volume()
+    assert cache.set(0, b'x' * 2**20, expire=0.001)
+    time.sleep(0.01)
+    assert cache.get(0) is None
+    assert len(cache) == 0
+    assert cache.volume() == volume
+    assert len(cache.check()) == 0
+
+
+def test_get_expired_read_handle_removes_file(cache):
+    assert cache.set(0, b'x' * 2**20, expire=None)
+    with cache.get(0, read=True) as reader:
+        filename = reader.name
+    assert cache.set(0, b'y' * 2**20, expire=0.001)
+    time.sleep(0.01)
+    assert cache.get(0, read=True) is None
+    assert not op.exists(filename)
+    assert len(cache) == 0
+    assert len(cache.check()) == 0
+
+
+def test_get_expired_defers_active_read_removal(cache):
+    value = b'0123456789' * 2**18
+    assert cache.set('key', value, expire=0.001)
+
+    reader = cache.read('key')
+    first = reader.read(len(value) // 2)
+    time.sleep(0.01)
+
+    real_remove = os.remove
+
+    def truncating_remove(path):
+        with open(path, 'r+b') as writer:
+            writer.truncate(0)
+        real_remove(path)
+
+    with mock.patch('diskcache.core.os.remove', truncating_remove):
+        assert cache.get('key') is None
+        assert op.exists(reader.name)
+        assert reader.read() == value[len(value) // 2 :]
+
+    reader.close()
+    assert not op.exists(reader.name)
+    assert cache.check() == []
+
+
+def test_get_expired_deferred_removal_waits_for_all_readers(cache):
+    value = b'x' * (cache.disk_min_file_size + 1)
+    assert cache.set('key', value, expire=0.001)
+
+    first = cache.read('key')
+    second = cache.read('key')
+    time.sleep(0.01)
+
+    assert cache.get('key') is None
+    assert op.exists(first.name)
+
+    first.close()
+    assert op.exists(second.name)
+
+    second.close()
+    assert not op.exists(second.name)
+    assert cache.check() == []
+
+
 def test_get_ioerror_fast_path(cache):
     assert cache.set(0, 0)
 
@@ -344,6 +418,9 @@ def test_get_expired_slow_path(cache):
     assert cache.set(0, 0, expire=0.001)
     time.sleep(0.01)
     assert cache.get(0) is None
+    assert cache.stats() == (0, 1)
+    assert len(cache) == 0
+    assert len(cache.check()) == 0
 
 
 def test_pop(cache):

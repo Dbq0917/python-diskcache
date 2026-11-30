@@ -223,10 +223,12 @@ Another four methods remove items from the cache::
 cache. Resetting the :ref:`cull_limit <tutorial-settings>` to zero will disable
 culling during :meth:`set <diskcache.Cache.set>` and :meth:`add
 <diskcache.Cache.add>` operations. Because culling is performed lazily, the
-reported length of the cache includes expired items. Iteration likewise
-includes expired items because it is a read-only operation. To exclude expired
-items you must explicitly call :meth:`expire <diskcache.Cache.expire>` which
-works regardless of the :ref:`cull_limit <tutorial-settings>`.
+reported length of the cache includes expired items until they are removed.
+:meth:`Get <diskcache.Cache.get>` removes expired items when it encounters
+them, but other expired items may remain. Iteration likewise includes expired
+items because it is a read-only operation. To remove all expired items you
+must explicitly call :meth:`expire <diskcache.Cache.expire>` which works
+regardless of the :ref:`cull_limit <tutorial-settings>`.
 
     >>> for num in range(100):
     ...     _ = cache.set(num, num, tag='odd' if num % 2 else 'even')
