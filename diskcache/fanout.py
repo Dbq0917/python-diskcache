@@ -492,17 +492,19 @@ class FanoutCache:
         return total
 
     def stats(self, enable=True, reset=False):
-        """Return cache statistics hits and misses.
+        """Return cache statistics.
 
-        :param bool enable: enable collecting statistics (default True)
-        :param bool reset: reset hits and misses to 0 (default False)
-        :return: (hits, misses)
+        Statistics from each shard are summed.
+
+        :param bool enable: enable collecting hit and miss statistics
+            (default True)
+        :param bool reset: reset statistics to 0 (default False)
+        :return: (hits, misses, expirations, evictions, deletes, clears,
+            culls)
 
         """
         results = [shard.stats(enable, reset) for shard in self._shards]
-        total_hits = sum(hits for hits, _ in results)
-        total_misses = sum(misses for _, misses in results)
-        return total_hits, total_misses
+        return tuple(sum(values) for values in zip(*results))
 
     def volume(self):
         """Return estimated total size of cache on disk.

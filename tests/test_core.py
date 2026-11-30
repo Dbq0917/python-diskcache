@@ -412,7 +412,7 @@ def test_del_expired(cache):
 def test_stats(cache):
     cache[0] = 0
 
-    assert cache.stats(enable=True) == (0, 0)
+    assert cache.stats(enable=True) == (0, 0, 0, 0, 0, 0, 0)
 
     for _ in range(100):
         cache[0]
@@ -420,8 +420,8 @@ def test_stats(cache):
     for _ in range(10):
         cache.get(1)
 
-    assert cache.stats(reset=True) == (100, 10)
-    assert cache.stats(enable=False) == (0, 0)
+    assert cache.stats(reset=True) == (100, 10, 0, 0, 0, 0, 0)
+    assert cache.stats(enable=False) == (0, 0, 0, 0, 0, 0, 0)
 
     for _ in range(100):
         cache[0]
@@ -429,8 +429,21 @@ def test_stats(cache):
     for _ in range(10):
         cache.get(1)
 
-    assert cache.stats() == (0, 0)
+    assert cache.stats() == (0, 0, 0, 0, 0, 0, 0)
     assert len(cache.check()) == 0
+
+
+def test_stats_delete_clear(cache):
+    for value in range(10):
+        cache[value] = value
+
+    for value in range(5):
+        assert cache.delete(value)
+
+    assert cache.clear() == 5
+    assert cache.stats() == (0, 0, 0, 0, 5, 5, 0)
+    assert cache.stats(reset=True) == (0, 0, 0, 0, 5, 5, 0)
+    assert cache.stats() == (0, 0, 0, 0, 0, 0, 0)
 
 
 def test_path(cache):
@@ -1140,6 +1153,17 @@ def test_cull_size_limit_0(cache):
     assert cache.volume() <= size_limit
 
 
+def test_cull_stats(cache):
+    cache.reset('cull_limit', 0)
+    cache.set('expired', 1, expire=1e-9)
+    cache.set('live', 2)
+    time.sleep(0.01)
+    cache.reset('size_limit', 0)
+
+    assert cache.cull() == 2
+    assert cache.stats() == (0, 0, 1, 1, 0, 0, 2)
+
+
 def test_cull_timeout(cache):
     transact = mock.Mock()
     transact.side_effect = [dc.Timeout]
@@ -1342,12 +1366,12 @@ def test_memoize(cache):
     for value in range(count):
         assert fibrec(value) == fibiter(value)
 
-    hits1, misses1 = cache.stats()
+    hits1, misses1 = cache.stats()[:2]
 
     for value in range(count):
         assert fibrec(value) == fibiter(value)
 
-    hits2, misses2 = cache.stats()
+    hits2, misses2 = cache.stats()[:2]
 
     assert hits2 == (hits1 + count)
     assert misses2 == misses1
@@ -1390,7 +1414,7 @@ def test_memoize_ignore(cache):
     assert test('a', 'b', 'c', arg0='d', arg1='e', arg2='f')
     assert test('a', 'w', 'c', arg0='d', arg1='x', arg2='f')
     assert test('a', 'y', 'c', arg0='d', arg1='z', arg2='f')
-    assert cache.stats() == (2, 1)
+    assert cache.stats() == (2, 1, 0, 0, 0, 0, 0)
 
 
 def test_memoize_iter(cache):

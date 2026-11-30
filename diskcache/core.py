@@ -65,7 +65,22 @@ METADATA = {
     'size': 0,
     'hits': 0,
     'misses': 0,
+    'expirations': 0,
+    'evictions': 0,
+    'deletes': 0,
+    'clears': 0,
+    'culls': 0,
 }
+
+STATISTICS = (
+    'hits',
+    'misses',
+    'expirations',
+    'evictions',
+    'deletes',
+    'clears',
+    'culls',
+)
 
 EVICTION_POLICY = {
     'none': {
@@ -897,6 +912,8 @@ class Cache:
             )
             sql(delete_expired, (now, cull_limit))
 
+            self._update_stats(sql, 'expirations', len(rows))
+
             for (filename,) in rows:
                 cleanup(filename)
 
@@ -920,6 +937,8 @@ class Cache:
                 select_policy.format(fields='rowid', now=now)
             )
             sql(delete, (cull_limit,))
+
+            self._update_stats(sql, 'evictions', len(rows))
 
             for (filename,) in rows:
                 cleanup(filename)
@@ -1360,6 +1379,7 @@ class Cache:
 
             ((rowid, filename),) = rows
             sql('DELETE FROM Cache WHERE rowid = ?', (rowid,))
+            self._update_stats(sql, 'deletes', 1)
             cleanup(filename)
 
             return True
@@ -2069,7 +2089,13 @@ class Cache:
             ' ORDER BY rowid LIMIT ?'
         )
         args = [tag, 0, 100]
-        return self._select_delete(select, args, arg_index=1, retry=retry)
+        return self._select_delete(
+            select,
+            args,
+            arg_index=1,
+            retry=retry,
+            statistic='evictions',
+        )
 
     def expire(self, now=None, retry=False):
         """Remove expired items from cache.
@@ -2096,7 +2122,13 @@ class Cache:
             ' ORDER BY expire_time LIMIT ?'
         )
         args = [0, now or time.time(), 100]
-        return self._select_delete(select, args, row_index=1, retry=retry)
+        return self._select_delete(
+            select,
+            args,
+            row_index=1,
+            retry=retry,
+            statistic='expirations',
+        )
 
     def cull(self, retry=False):
         """Cull items from cache until volume is less than size limit.
@@ -2127,6 +2159,7 @@ class Cache:
         select_policy = EVICTION_POLICY[self.eviction_policy]['cull']
 
         if select_policy is None:
+            self._update_stats(self._sql, 'culls', count)
             return 0
 
         select_filename = select_policy.format(fields='filename', now=now)
@@ -2146,11 +2179,15 @@ class Cache:
                     )
                     sql(delete, (10,))
 
+                    self._update_stats(sql, 'evictions', len(rows))
+
                     for (filename,) in rows:
                         cleanup(filename)
         except Timeout:
+            self._update_stats(self._sql, 'culls', count)
             raise Timeout(count) from None
 
+        self._update_stats(self._sql, 'culls', count)
         return count
 
     def clear(self, retry=False):
@@ -2177,10 +2214,21 @@ class Cache:
             ' ORDER BY rowid LIMIT ?'
         )
         args = [0, 100]
-        return self._select_delete(select, args, retry=retry)
+        return self._select_delete(
+            select,
+            args,
+            retry=retry,
+            statistic='clears',
+        )
 
     def _select_delete(
-        self, select, args, row_index=0, arg_index=0, retry=False
+        self,
+        select,
+        args,
+        row_index=0,
+        arg_index=0,
+        retry=False,
+        statistic=None,
     ):
         count = 0
         delete = 'DELETE FROM Cache WHERE rowid IN (%s)'
@@ -2195,6 +2243,7 @@ class Cache:
 
                     count += len(rows)
                     sql(delete % ','.join(str(row[0]) for row in rows))
+                    self._update_stats(sql, statistic, len(rows))
 
                     for row in rows:
                         args[arg_index] = row[row_index]
@@ -2308,20 +2357,43 @@ class Cache:
         next(iterator)
         return iterator
 
-    def stats(self, enable=True, reset=False):
-        """Return cache statistics hits and misses.
+    @staticmethod
+    def _update_stats(sql, key, count):
+        if count and key is not None:
+            sql(
+                'UPDATE Settings SET value = value + ? WHERE key = ?',
+                (count, key),
+            )
 
-        :param bool enable: enable collecting statistics (default True)
-        :param bool reset: reset hits and misses to 0 (default False)
-        :return: (hits, misses)
+    def stats(self, enable=True, reset=False):
+        """Return cache statistics.
+
+        Cache statistics include hits, misses, and counts of items removed by
+        expiration, eviction, delete, clear, and cull.
+
+        :param bool enable: enable collecting hit and miss statistics
+            (default True)
+        :param bool reset: reset statistics to 0 (default False)
+        :return: (hits, misses, expirations, evictions, deletes, clears,
+            culls)
 
         """
         # pylint: disable=E0203,W0201
-        result = (self.reset('hits'), self.reset('misses'))
+        placeholders = ', '.join('?' for _ in STATISTICS)
+        select = (
+            'SELECT key, value FROM Settings'
+            ' WHERE key IN (%s)' % placeholders
+        )
+        rows = self._sql_retry(select, STATISTICS).fetchall()
+        values = dict(rows)
+        result = tuple(values[key] for key in STATISTICS)
 
         if reset:
-            self.reset('hits', 0)
-            self.reset('misses', 0)
+            update = (
+                'UPDATE Settings SET value = 0'
+                ' WHERE key IN (%s)' % placeholders
+            )
+            self._sql_retry(update, STATISTICS)
 
         self.reset('statistics', enable)
 

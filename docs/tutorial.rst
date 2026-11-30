@@ -353,16 +353,19 @@ in bytes of the cache directory on disk.
 
 .. _tutorial-statistics:
 
-The second is :meth:`stats <diskcache.Cache.stats>` which returns cache hits
-and misses. Cache statistics must first be enabled.
+The second is :meth:`stats <diskcache.Cache.stats>` which returns cache hits,
+misses, and counts of items removed by expiration, eviction, delete, clear,
+and cull. Hit and miss statistics must first be enabled.
 
+    >>> _ = cache.stats(enable=True, reset=True)
     >>> cache.stats(enable=True)
-    (0, 0)
+    (0, 0, 0, 0, 0, 0, 0)
     >>> for num in range(100):
     ...     _ = cache.set(num, num)
     >>> for num in range(150):
     ...     _ = cache.get(num)
-    >>> hits, misses = cache.stats(enable=False, reset=True)
+    >>> stats = cache.stats(enable=False, reset=True)
+    >>> hits, misses = stats[:2]
     >>> (hits, misses)
     (100, 50)
 

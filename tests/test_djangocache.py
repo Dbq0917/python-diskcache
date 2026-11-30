@@ -1127,12 +1127,12 @@ class DiskCacheTests(BaseCacheTests, TestCase):
         for value in range(count):
             self.assertEqual(fibrec(value), fibiter(value))
 
-        hits1, misses1 = cache.stats()
+        hits1, misses1 = cache.stats()[:2]
 
         for value in range(count):
             self.assertEqual(fibrec(value), fibiter(value))
 
-        hits2, misses2 = cache.stats()
+        hits2, misses2 = cache.stats()[:2]
 
         self.assertEqual(hits2, hits1 + count)
         self.assertEqual(misses2, misses1)

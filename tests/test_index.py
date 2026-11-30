@@ -169,12 +169,12 @@ def test_memoize(index):
     for value in range(count):
         assert fibrec(value) == fibiter(value)
 
-    hits1, misses1 = index._cache.stats()
+    hits1, misses1 = index._cache.stats()[:2]
 
     for value in range(count):
         assert fibrec(value) == fibiter(value)
 
-    hits2, misses2 = index._cache.stats()
+    hits2, misses2 = index._cache.stats()[:2]
 
     assert hits2 == (hits1 + count)
     assert misses2 == misses1

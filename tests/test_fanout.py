@@ -457,7 +457,7 @@ def test_stats(cache):
     for value in range(100):
         cache[value] = value
 
-    assert cache.stats(enable=True) == (0, 0)
+    assert cache.stats(enable=True) == (0, 0, 0, 0, 0, 0, 0)
 
     for value in range(100):
         cache[value]
@@ -465,8 +465,8 @@ def test_stats(cache):
     for value in range(100, 110):
         cache.get(value)
 
-    assert cache.stats(reset=True) == (100, 10)
-    assert cache.stats(enable=False) == (0, 0)
+    assert cache.stats(reset=True) == (100, 10, 0, 0, 0, 0, 0)
+    assert cache.stats(enable=False) == (0, 0, 0, 0, 0, 0, 0)
 
     for value in range(100):
         cache[value]
@@ -474,7 +474,12 @@ def test_stats(cache):
     for value in range(100, 110):
         cache.get(value)
 
-    assert cache.stats() == (0, 0)
+    assert cache.stats() == (0, 0, 0, 0, 0, 0, 0)
+
+    for value in range(100):
+        assert cache.delete(value)
+
+    assert cache.stats() == (0, 0, 0, 0, 100, 0, 0)
     assert len(cache.check()) == 0
 
 
@@ -547,12 +552,12 @@ def test_memoize(cache):
     for value in range(count):
         assert fibrec(value) == fibiter(value)
 
-    hits1, misses1 = cache.stats()
+    hits1, misses1 = cache.stats()[:2]
 
     for value in range(count):
         assert fibrec(value) == fibiter(value)
 
-    hits2, misses2 = cache.stats()
+    hits2, misses2 = cache.stats()[:2]
 
     assert hits2 == hits1 + count
     assert misses2 == misses1

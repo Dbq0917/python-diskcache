@@ -300,11 +300,13 @@ class DjangoCache(BaseCache):
         return self._cache.expire()
 
     def stats(self, enable=True, reset=False):
-        """Return cache statistics hits and misses.
+        """Return cache statistics.
 
-        :param bool enable: enable collecting statistics (default True)
-        :param bool reset: reset hits and misses to 0 (default False)
-        :return: (hits, misses)
+        :param bool enable: enable collecting hit and miss statistics
+            (default True)
+        :param bool reset: reset statistics to 0 (default False)
+        :return: (hits, misses, expirations, evictions, deletes, clears,
+            culls)
 
         """
         return self._cache.stats(enable=enable, reset=reset)
