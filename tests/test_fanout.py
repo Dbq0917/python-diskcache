@@ -8,6 +8,7 @@ import os.path as op
 import pathlib
 import pickle
 import shutil
+import sqlite3
 import subprocess as sp
 import tempfile
 import threading
@@ -153,24 +154,296 @@ def stress_add(cache, limit, results):
 
 
 def test_add_concurrent():
-    with dc.FanoutCache(shards=1) as cache:
-        results = co.deque()
+    cache_directory = tempfile.mkdtemp(prefix='diskcache-add-concurrent-')
+    try:
         limit = 1000
 
-        threads = [
-            threading.Thread(target=stress_add, args=(cache, limit, results))
-            for _ in range(16)
-        ]
+        # First generation: eight shard directories populated by concurrent
+        # add operations. Each key is added exactly once across all threads.
+        with dc.FanoutCache(cache_directory, shards=8) as cache:
+            results = co.deque()
 
-        for thread in threads:
-            thread.start()
+            threads = [
+                threading.Thread(
+                    target=stress_add, args=(cache, limit, results)
+                )
+                for _ in range(16)
+            ]
 
-        for thread in threads:
-            thread.join()
+            for thread in threads:
+                thread.start()
 
-        assert sum(results) == limit
-        cache.check()
-    shutil.rmtree(cache.directory, ignore_errors=True)
+            for thread in threads:
+                thread.join()
+
+            assert sum(results) == limit
+            assert len(cache) == limit
+            assert cache.check() == []
+
+            digest = cache._hash
+            rerouted = [
+                num
+                for num in range(limit)
+                if digest(num) % 8 != digest(num) % 16
+            ]
+            assert rerouted  # The 8 -> 16 remap strands a share of keys.
+
+        # Restart with sixteen shards. The changed shard count is treated
+        # as a migration: old keys are found through the previous layout.
+        with dc.FanoutCache(cache_directory, shards=16) as cache:
+            assert cache._legacy_counts == (8,)
+            digest = cache._hash
+
+            def shard_rows(index):
+                connection = sqlite3.connect(
+                    op.join(cache_directory, '%03d' % index, 'cache.db')
+                )
+                try:
+                    return dict(
+                        connection.execute('SELECT key, value FROM Cache')
+                    )
+                finally:
+                    connection.close()
+
+            # The next write to a stranded key routes to the new shard and
+            # the old-generation copy is removed after the new one commits.
+            write_key = next(
+                num
+                for num in range(limit)
+                if digest(num) % 8 != digest(num) % 16
+            )
+            old_index = digest(write_key) % 8
+            new_index = digest(write_key) % 16
+            assert old_index != new_index
+            assert shard_rows(old_index).get(write_key) == write_key
+
+            cache[write_key] = write_key + 10_000
+
+            assert cache[write_key] == write_key + 10_000
+            assert shard_rows(new_index).get(write_key) == write_key + 10_000
+            assert write_key not in shard_rows(old_index)
+
+            # Concurrent reads see both generations and incrementally move
+            # every remaining old key into its new shard, one key at a time
+            # (the keyspace is never scanned for migration).
+            errors = []
+
+            def read_slice(thread_id):
+                try:
+                    for num in range(thread_id, limit, 16):
+                        expected = (
+                            write_key + 10_000 if num == write_key else num
+                        )
+                        assert cache.get(num) == expected
+                except BaseException as error:  # pragma: no cover - debug
+                    errors.append(error)
+
+            threads = [
+                threading.Thread(target=read_slice, args=(thread_id,))
+                for thread_id in range(16)
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+
+            assert errors == []
+            assert len(cache) == limit
+            assert cache.check() == []
+
+            # Each key has exactly one copy across the two generations.
+            locations = {}
+            for index in range(16):
+                for key in shard_rows(index):
+                    assert key not in locations
+                    locations[key] = index
+            assert set(locations) == set(range(limit))
+            assert locations[write_key] == new_index
+
+            # A key relocated by a read now lives in its new shard only.
+            read_key = next(
+                num
+                for num in range(limit)
+                if num != write_key and digest(num) % 8 != digest(num) % 16
+            )
+            assert read_key in shard_rows(digest(read_key) % 16)
+            assert read_key not in shard_rows(digest(read_key) % 8)
+
+    finally:
+        shutil.rmtree(cache_directory, ignore_errors=True)
+
+
+def test_shard_count_migration_read_and_write():
+    """8 -> 16 restart: old keys readable and relocated on access/write."""
+    cache_directory = tempfile.mkdtemp(prefix='dc-migrate-basic-')
+    try:
+        big_value = b'file-value' * 20_000  # Larger than disk_min_file_size.
+
+        with dc.FanoutCache(cache_directory, shards=8) as cache:
+            cache.set(8, 80)  # Hash 8 routes old shard 0 -> new shard 8.
+            cache.set(0, 0)  # Hash 0 stays in shard 0 under both counts.
+            cache.set(9, 9)  # Old shard 1 -> new shard 9.
+            cache.set('tagged', 'v', tag='red', expire=3600)
+            cache.set(24, big_value)  # Rerouted file value: old 0 -> new 8.
+            digest = cache._hash
+            assert digest(8) % 8 == 0 and digest(8) % 16 == 8
+            assert digest(24) % 8 == 0 and digest(24) % 16 == 8
+
+        with dc.FanoutCache(cache_directory, shards=16) as cache:
+            assert cache._generations == (8, 16)
+            assert cache._legacy_counts == (8,)
+
+            assert 8 in cache
+            assert 24 in cache
+
+            # Reads serve the old generation and lazily relocate the key.
+            assert cache.get(8) == 80
+            assert cache.get(0) == 0
+            value, expire_time, tag = cache.get(
+                'tagged', expire_time=True, tag=True
+            )
+            assert (value, tag) == ('v', 'red')
+            assert expire_time is not None
+
+            # A file handle can still read the value from the old directory.
+            with cache.read(24) as reader:
+                assert reader.read() == big_value
+
+            # The next regular read moves the file value into the new shard
+            # and removes the old row together with its value file.
+            assert cache.get(24) == big_value
+            assert cache.check() == []
+            assert len(cache) == 5
+
+            # A write to an unread stranded key commits to the new shard and
+            # purges the old-generation copy.
+            assert cache.set(9, 900) is True
+            assert cache.get(9) == 900
+            assert cache.check() == []
+
+        # Reopening with the same shard count keeps the generation history.
+        with dc.FanoutCache(cache_directory, shards=16) as cache:
+            assert cache._legacy_counts == (8,)
+            assert cache.get(8) == 80
+            assert cache.get(9) == 900
+            assert cache.check() == []
+    finally:
+        shutil.rmtree(cache_directory, ignore_errors=True)
+
+
+def test_shard_count_migration_crud():
+    """Add/pop/delete/delitem/incr/touch work across both generations."""
+    cache_directory = tempfile.mkdtemp(prefix='dc-migrate-crud-')
+    try:
+        with dc.FanoutCache(cache_directory, shards=8) as cache:
+            for key in range(64):
+                cache.set(key, key)
+            cache.set('touch-me', 'x', expire=3600)
+            digest = cache._hash
+            stranded = [
+                key for key in range(64) if digest(key) % 8 != digest(key) % 16
+            ]
+            assert len(stranded) > 10
+            pop_key = stranded[0]
+            delete_key = stranded[1]
+            del_key = stranded[2]
+            add_key = stranded[3]
+            incr_key = stranded[4]
+
+        with dc.FanoutCache(cache_directory, shards=16) as cache:
+            # add respects the legacy copy and relocates the original value.
+            assert cache.add(add_key, 999) is False
+            assert cache.get(add_key) == add_key
+            assert cache.add(999, 1) is True
+            assert cache.get(999) == 1
+
+            # incr continues from the value stored in the old generation.
+            assert cache.incr(incr_key, 5, retry=True) == incr_key + 5
+            assert cache.get(incr_key) == incr_key + 5
+
+            # touch relocates the key and updates its expiry.
+            assert cache.touch('touch-me', expire=100, retry=True) is True
+            value, expire_time = cache.get('touch-me', expire_time=True)
+            assert value == 'x' and expire_time is not None
+
+            # pop removes a still-legacy key directly from its old shard.
+            assert cache.pop(pop_key) == pop_key
+            assert pop_key not in cache
+
+            # delete and __delitem__ remove keys across generations.
+            assert cache.delete(delete_key, retry=True) is True
+            assert cache.delete(delete_key) is False
+            assert delete_key not in cache
+
+            del cache[del_key]
+            assert del_key not in cache
+
+            assert cache.check() == []
+    finally:
+        shutil.rmtree(cache_directory, ignore_errors=True)
+
+
+def test_shard_count_migration_inferred_layout():
+    """Caches without fanout.json are understood from shard directories."""
+    cache_directory = tempfile.mkdtemp(prefix='dc-migrate-old-')
+    try:
+        disk = dc.Disk(cache_directory)
+        for key in range(40):
+            index = disk.hash(key) % 8
+            shard = dc.Cache(op.join(cache_directory, '%03d' % index))
+            shard.set(key, key)
+            shard.close()
+
+        assert not op.exists(op.join(cache_directory, 'fanout.json'))
+
+        with dc.FanoutCache(cache_directory, shards=16) as cache:
+            assert cache._legacy_counts == (8,)
+            for key in range(40):
+                assert cache.get(key) == key
+            assert cache.check() == []
+    finally:
+        shutil.rmtree(cache_directory, ignore_errors=True)
+
+
+def test_shard_count_migration_corrupt_metadata():
+    """A corrupt generation file falls back to directory inference."""
+    cache_directory = tempfile.mkdtemp(prefix='dc-migrate-meta-')
+    try:
+        with dc.FanoutCache(cache_directory, shards=8) as cache:
+            cache.set('a', 1)
+
+        with open(op.join(cache_directory, 'fanout.json'), 'w') as writer:
+            writer.write('{not valid json')
+
+        with dc.FanoutCache(cache_directory, shards=16) as cache:
+            assert cache._legacy_counts == (8,)
+            assert cache.get('a') == 1
+            assert cache.check() == []
+
+        with open(op.join(cache_directory, 'fanout.json'), 'r') as reader:
+            assert '"counts":[8,16]' in reader.read().replace(' ', '')
+    finally:
+        shutil.rmtree(cache_directory, ignore_errors=True)
+
+
+def test_shard_count_shrink_generation():
+    """Shrinking 16 -> 8 reads legacy shards beyond the active range."""
+    cache_directory = tempfile.mkdtemp(prefix='dc-migrate-shrink-')
+    try:
+        with dc.FanoutCache(cache_directory, shards=16) as cache:
+            for key in range(128):
+                cache.set(key, key)
+
+        with dc.FanoutCache(cache_directory, shards=8) as cache:
+            assert cache._legacy_counts == (16,)
+            for key in range(128):
+                assert cache.get(key) == key
+            assert len(cache) == 128
+            assert cache.check() == []
+
+        assert cache._extra_shards == {}
+    finally:
+        shutil.rmtree(cache_directory, ignore_errors=True)
 
 
 def test_incr(cache):

@@ -438,6 +438,26 @@ is one gigabyte and there are four shards so each cache shard has a size limit
 of 256 megabytes. Items that are larger than the size limit are immediately
 culled.
 
+**Changing the number of shards.** The shard count is part of the on-disk
+layout: a key is routed to shard
+``hash(key) % shards``. Reopening an existing cache directory with a different
+``shards`` value is treated as a migration instead of silently using a new
+layout. The shard-count history is recorded in a ``fanout.json`` file in the
+cache directory; caches created by older releases are understood by inferring
+the count from the ``%03d`` shard directories.
+
+Reads try the active shard count first and then consult the previous
+generations, so keys written under the old layout stay visible across the
+restart. When a key is found in an older generation it is returned and
+incrementally relocated to its active shard: the destination copy is written
+and confirmed before the legacy copy (and its value file) is removed. Writes
+always target the active generation and likewise remove stale copies of the
+same key from older generations. The migration is per-key and lazy: the key
+space is never scanned, reads and writes see both generations at the same
+time, and a key exists in exactly one generation once relocation finishes.
+Old shard directories retain data for keys that have not been accessed yet;
+they are never deleted wholesale.
+
 Caches have an additional feature: :meth:`memoizing
 <diskcache.FanoutCache.memoize>` decorator. The decorator wraps a callable and
 caches arguments and return values.

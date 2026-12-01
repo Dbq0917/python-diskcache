@@ -3,14 +3,72 @@
 import contextlib as cl
 import functools
 import itertools as it
+import json
 import operator
+import os
 import os.path as op
+import re
 import sqlite3
 import tempfile
 import time
 
 from .core import DEFAULT_SETTINGS, ENOVAL, Cache, Disk, Timeout
 from .persistent import Deque, Index
+
+META_FILENAME = 'fanout.json'
+SHARD_DIR_PATTERN = re.compile(r'^\d{3}$')
+
+
+def _infer_shard_count(directory):
+    """Infer the shard count from legacy ``%03d`` shard directories."""
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return 0
+    numbers = sorted(
+        int(name)
+        for name in names
+        if SHARD_DIR_PATTERN.match(name) and op.isdir(op.join(directory, name))
+    )
+    if numbers and numbers == list(range(len(numbers))):
+        return len(numbers)
+    return 0
+
+
+def _load_generation_history(directory, shards):
+    """Return ordered shard-count generations recorded for `directory`.
+
+    The active `shards` count is always the final entry. A missing or
+    unreadable metadata file is tolerated by inferring the layout from the
+    existing shard directories so caches created by older releases stay
+    readable after a shard-count change.
+
+    """
+    meta_path = op.join(directory, META_FILENAME)
+    history = []
+    if op.isfile(meta_path):
+        try:
+            with open(meta_path, 'r', encoding='utf-8') as reader:
+                data = json.load(reader)
+            history = [int(count) for count in data.get('counts', ())]
+        except (OSError, ValueError, TypeError):
+            history = []
+    if not history:
+        inferred = _infer_shard_count(directory)
+        if inferred:
+            history = [inferred]
+    if not history or history[-1] != shards:
+        history.append(shards)
+    return history
+
+
+def _save_generation_history(directory, history):
+    """Persist the shard-count generation history atomically."""
+    meta_path = op.join(directory, META_FILENAME)
+    temp_path = meta_path + '.tmp'
+    with open(temp_path, 'w', encoding='utf-8') as writer:
+        json.dump({'version': 1, 'counts': history}, writer)
+    os.replace(temp_path, meta_path)
 
 
 class FanoutCache:
@@ -34,12 +92,26 @@ class FanoutCache:
         directory = op.expanduser(directory)
         directory = op.expandvars(directory)
 
+        os.makedirs(directory, exist_ok=True)
+
         default_size_limit = DEFAULT_SETTINGS['size_limit']
         size_limit = settings.pop('size_limit', default_size_limit) / shards
+
+        history = _load_generation_history(directory, shards)
+        _save_generation_history(directory, history)
 
         self._count = shards
         self._directory = directory
         self._disk = disk
+        self._timeout = timeout
+        self._settings = settings
+        self._shard_size_limit = size_limit
+        self._generations = tuple(history)
+        distinct_counts = tuple(dict.fromkeys(history))
+        self._legacy_counts = tuple(
+            count for count in reversed(distinct_counts) if count != shards
+        )
+        self._extra_shards = {}
         self._shards = tuple(
             Cache(
                 directory=op.join(directory, '%03d' % num),
@@ -59,6 +131,123 @@ class FanoutCache:
     def directory(self):
         """Cache directory."""
         return self._directory
+
+    def _route(self, key):
+        """Return the active-generation shard responsible for `key`."""
+        return self._shards[self._hash(key) % self._count]
+
+    def _shard_for_generation(self, count, index):
+        """Return the Cache for shard `index` of generation `count`.
+
+        Shard directories use the ``%03d`` naming so indices within the
+        active range reuse the active shard objects (the same database may
+        serve both the current and a legacy routing). Legacy indices beyond
+        the active shard count get a lazily opened Cache that is closed with
+        the FanoutCache.
+
+        """
+        if index < self._count:
+            return self._shards[index]
+        cache_key = (count, index)
+        shard = self._extra_shards.get(cache_key)
+        if shard is None:
+            shard = Cache(
+                directory=op.join(self._directory, '%03d' % index),
+                timeout=self._timeout,
+                disk=self._disk,
+                size_limit=self._shard_size_limit,
+                **self._settings,
+            )
+            self._extra_shards[cache_key] = shard
+        return shard
+
+    def _legacy_candidates(self, key):
+        """Yield legacy-generation shards that may still hold `key`."""
+        digest = self._hash(key)
+        for count in self._legacy_counts:
+            yield self._shard_for_generation(count, digest % count)
+
+    @staticmethod
+    def _is_miss(result, flagged):
+        if flagged:
+            return not isinstance(result, tuple) or result[0] is ENOVAL
+        return result is ENOVAL
+
+    def _relocate(self, key, source, destination):
+        """Move a live item from a legacy shard into the active shard.
+
+        The destination write uses :meth:`Cache.add` so a concurrent update
+        that already landed in the active generation is never overwritten
+        with stale data. The legacy copy is removed only after the
+        destination copy is confirmed readable. The move is idempotent and
+        a failure leaves the legacy copy in place for a later attempt.
+
+        """
+        try:
+            fetched = source.get(
+                key, default=ENOVAL, expire_time=True, tag=True, retry=True
+            )
+        except (Timeout, sqlite3.OperationalError):
+            return False
+        if self._is_miss(fetched, True):
+            return False
+
+        value, expire_time, tag = fetched
+        expire = None
+        if expire_time is not None:
+            expire = max(0.0, expire_time - time.time())
+
+        try:
+            destination.add(key, value, expire=expire, tag=tag, retry=True)
+        except (Timeout, sqlite3.OperationalError):
+            return False
+        try:
+            confirmed = key in destination
+        except (Timeout, sqlite3.OperationalError):
+            return False
+        if not confirmed:
+            return False
+
+        try:
+            source.delete(key, retry=True)
+        except (Timeout, sqlite3.OperationalError):
+            return False
+        return True
+
+    def _purge_legacy(self, key, destination):
+        """Delete stale copies of `key` from older generations.
+
+        A read-only membership check precedes the delete so steady-state
+        writes avoid taking write locks on legacy shard databases.
+
+        """
+        for shard in self._legacy_candidates(key):
+            if shard is destination:
+                continue
+            try:
+                if key in shard:
+                    shard.delete(key, retry=False)
+            except (Timeout, sqlite3.OperationalError):
+                pass
+
+    def _ensure_current(self, key, destination):
+        """Relocate `key` from a legacy generation when absent actively."""
+        if not self._legacy_counts:
+            return
+        try:
+            if key in destination:
+                return
+        except (Timeout, sqlite3.OperationalError):
+            return
+        for source in self._legacy_candidates(key):
+            if source is destination:
+                continue
+            try:
+                if key in source:
+                    self._relocate(key, source, destination)
+                    return
+            except (Timeout, sqlite3.OperationalError):
+                continue
 
     def __getattr__(self, name):
         safe_names = {'timeout', 'disk'}
@@ -118,12 +307,13 @@ class FanoutCache:
         :return: True if item was set
 
         """
-        index = self._hash(key) % self._count
-        shard = self._shards[index]
+        shard = self._route(key)
         try:
-            return shard.set(key, value, expire, read, tag, retry)
+            result = shard.set(key, value, expire, read, tag, retry)
         except Timeout:
             return False
+        self._purge_legacy(key, shard)
+        return result
 
     def __setitem__(self, key, value):
         """Set `key` and `value` item in cache.
@@ -134,9 +324,7 @@ class FanoutCache:
         :param value: value for item
 
         """
-        index = self._hash(key) % self._count
-        shard = self._shards[index]
-        shard[key] = value
+        self.set(key, value, retry=True)
 
     def touch(self, key, expire=None, retry=False):
         """Touch `key` in cache and update `expire` time.
@@ -151,8 +339,8 @@ class FanoutCache:
         :return: True if key was touched
 
         """
-        index = self._hash(key) % self._count
-        shard = self._shards[index]
+        shard = self._route(key)
+        self._ensure_current(key, shard)
         try:
             return shard.touch(key, expire, retry)
         except Timeout:
@@ -182,12 +370,26 @@ class FanoutCache:
         :return: True if item was added
 
         """
-        index = self._hash(key) % self._count
-        shard = self._shards[index]
+        shard = self._route(key)
+        for legacy in self._legacy_candidates(key):
+            if legacy is shard:
+                continue
+            try:
+                legacy_present = key in legacy
+            except (Timeout, sqlite3.OperationalError):
+                legacy_present = False
+            if legacy_present:
+                # The key already exists in an older generation. Add keeps
+                # its no-overwrite semantics and lazily relocates the item.
+                self._relocate(key, legacy, shard)
+                return False
         try:
-            return shard.add(key, value, expire, read, tag, retry)
+            added = shard.add(key, value, expire, read, tag, retry)
         except Timeout:
             return False
+        if added:
+            self._purge_legacy(key, shard)
+        return added
 
     def incr(self, key, delta=1, default=0, retry=False):
         """Increment value by delta for item with key.
@@ -213,8 +415,8 @@ class FanoutCache:
         :raises KeyError: if key is not found and default is None
 
         """
-        index = self._hash(key) % self._count
-        shard = self._shards[index]
+        shard = self._route(key)
+        self._ensure_current(key, shard)
         try:
             return shard.incr(key, delta, default, retry)
         except Timeout:
@@ -247,8 +449,8 @@ class FanoutCache:
         :raises KeyError: if key is not found and default is None
 
         """
-        index = self._hash(key) % self._count
-        shard = self._shards[index]
+        shard = self._route(key)
+        self._ensure_current(key, shard)
         try:
             return shard.decr(key, delta, default, retry)
         except Timeout:
@@ -279,12 +481,36 @@ class FanoutCache:
         :return: value for item if key is found else default
 
         """
-        index = self._hash(key) % self._count
-        shard = self._shards[index]
-        try:
-            return shard.get(key, default, read, expire_time, tag, retry)
-        except (Timeout, sqlite3.OperationalError):
-            return default
+        destination = self._route(key)
+        flagged = expire_time or tag
+        candidates = [destination]
+        candidates.extend(self._legacy_candidates(key))
+
+        for position, shard in enumerate(candidates):
+            try:
+                result = shard.get(key, ENOVAL, read, expire_time, tag, retry)
+            except (Timeout, sqlite3.OperationalError):
+                continue
+            if self._is_miss(result, flagged):
+                continue
+
+            if read:
+                return result
+            if position == 0:
+                # The active generation already has the item; converge any
+                # duplicate left behind by an interrupted relocation.
+                self._purge_legacy(key, destination)
+            else:
+                # Found in an older generation: serve it and incrementally
+                # move it into the active shard (lazy, per-key, no scan).
+                self._relocate(key, shard, destination)
+            return result
+
+        if flagged:
+            if expire_time and tag:
+                return (default, None, None)
+            return (default, None)
+        return default
 
     def __getitem__(self, key):
         """Return corresponding value for `key` from cache.
@@ -296,9 +522,10 @@ class FanoutCache:
         :raises KeyError: if key is not found
 
         """
-        index = self._hash(key) % self._count
-        shard = self._shards[index]
-        return shard[key]
+        value = self.get(key, default=ENOVAL, retry=True)
+        if value is ENOVAL:
+            raise KeyError(key)
+        return value
 
     def read(self, key):
         """Return file handle corresponding to `key` from cache.
@@ -320,9 +547,21 @@ class FanoutCache:
         :return: True if key is found
 
         """
-        index = self._hash(key) % self._count
-        shard = self._shards[index]
-        return key in shard
+        destination = self._route(key)
+        try:
+            if key in destination:
+                return True
+        except (Timeout, sqlite3.OperationalError):
+            pass
+        for shard in self._legacy_candidates(key):
+            if shard is destination:
+                continue
+            try:
+                if key in shard:
+                    return True
+            except (Timeout, sqlite3.OperationalError):
+                continue
+        return False
 
     def pop(
         self, key, default=None, expire_time=False, tag=False, retry=False
@@ -345,12 +584,33 @@ class FanoutCache:
         :return: value for item if key is found else default
 
         """
-        index = self._hash(key) % self._count
-        shard = self._shards[index]
+        shard = self._route(key)
+        flagged = expire_time or tag
+
         try:
-            return shard.pop(key, default, expire_time, tag, retry)
+            result = shard.pop(key, ENOVAL, expire_time, tag, retry)
         except Timeout:
-            return default
+            result = ENOVAL
+
+        if not self._is_miss(result, flagged):
+            self._purge_legacy(key, shard)
+            return result
+
+        for legacy in self._legacy_candidates(key):
+            if legacy is shard:
+                continue
+            try:
+                result = legacy.pop(key, ENOVAL, expire_time, tag, retry)
+            except Timeout:
+                continue
+            if not self._is_miss(result, flagged):
+                return result
+
+        if flagged:
+            if expire_time and tag:
+                return (default, None, None)
+            return (default, None)
+        return default
 
     def delete(self, key, retry=False):
         """Delete corresponding item for `key` from cache.
@@ -365,12 +625,20 @@ class FanoutCache:
         :return: True if item was deleted
 
         """
-        index = self._hash(key) % self._count
-        shard = self._shards[index]
+        shard = self._route(key)
         try:
-            return shard.delete(key, retry)
+            deleted = shard.delete(key, retry)
         except Timeout:
             return False
+        for legacy in self._legacy_candidates(key):
+            if legacy is shard:
+                continue
+            try:
+                if legacy.delete(key, retry):
+                    deleted = True
+            except Timeout:
+                pass
+        return deleted
 
     def __delitem__(self, key):
         """Delete corresponding item for `key` from cache.
@@ -381,9 +649,8 @@ class FanoutCache:
         :raises KeyError: if key is not found
 
         """
-        index = self._hash(key) % self._count
-        shard = self._shards[index]
-        del shard[key]
+        if not self.delete(key, retry=True):
+            raise KeyError(key)
 
     def check(self, fix=False, retry=False):
         """Check database and file system consistency.
@@ -516,6 +783,9 @@ class FanoutCache:
         """Close database connection."""
         for shard in self._shards:
             shard.close()
+        for shard in self._extra_shards.values():
+            shard.close()
+        self._extra_shards.clear()
         self._caches.clear()
         self._deques.clear()
         self._indexes.clear()
