@@ -3,6 +3,7 @@
 import errno
 import hashlib
 import io
+import json
 import os
 import os.path as op
 import pathlib
@@ -14,6 +15,7 @@ import tempfile
 import threading
 import time
 import warnings
+import zlib
 from unittest import mock
 
 import pytest
@@ -101,6 +103,72 @@ def test_custom_disk():
             assert key == value
 
         test_memoize_iter(cache)
+
+    shutil.rmtree(cache.directory, ignore_errors=True)
+
+
+def test_json_disk_stream_compressed():
+    with dc.Cache(
+        disk=dc.JSONDisk,
+        disk_compress_level=6,
+        disk_min_file_size=128,
+    ) as cache:
+        value = {'data': 'x' * 10000}
+        payload = json.dumps(value).encode('utf-8')
+
+        cache.set('big', io.BytesIO(payload), read=True)
+
+        assert cache.get('big') == value
+
+        # The spilled file must hold zlib-compressed bytes rather than the
+        # raw JSON, otherwise fetch raises "incorrect header check".
+        rows = cache._sql(
+            'SELECT filename FROM Cache WHERE key = ?',
+            (cache._disk.put('big')[0],),
+        ).fetchall()
+        ((filename,),) = rows
+        assert filename is not None
+
+        full_path = op.join(cache.directory, filename)
+        with open(full_path, 'rb') as reader:
+            assert zlib.decompress(reader.read()) == payload
+
+        # cache.read returns a handle to the compressed bytes.
+        with cache.read('big') as reader:
+            assert zlib.decompress(reader.read()) == payload
+
+        # Overwriting a streamed key keeps working (old file cleanup).
+        other = {'data': 'y' * 20000}
+        cache.set('big', io.BytesIO(json.dumps(other).encode()), read=True)
+        assert cache.get('big') == other
+        cache.check()
+
+    shutil.rmtree(cache.directory, ignore_errors=True)
+
+
+def test_json_disk_stream_legacy_uncompressed():
+    with dc.Cache(
+        disk=dc.JSONDisk,
+        disk_compress_level=6,
+        disk_min_file_size=128,
+    ) as cache:
+        value = {'data': 'x' * 10000}
+        payload = json.dumps(value).encode('utf-8')
+
+        cache.set('big', io.BytesIO(payload), read=True)
+
+        rows = cache._sql(
+            'SELECT filename FROM Cache WHERE key = ?',
+            (cache._disk.put('big')[0],),
+        ).fetchall()
+        ((filename,),) = rows
+
+        # Simulate a value written by older releases through the streaming
+        # path: the spilled file holds uncompressed JSON bytes.
+        with open(op.join(cache.directory, filename), 'wb') as writer:
+            writer.write(payload)
+
+        assert cache.get('big') == value
 
     shutil.rmtree(cache.directory, ignore_errors=True)
 

@@ -360,7 +360,12 @@ class JSONDisk(Disk):
         return json.loads(zlib.decompress(data).decode('utf-8'))
 
     def store(self, value, read, key=UNKNOWN):
-        if not read:
+        if read:
+            # Values streamed from a binary file-like object bypass the
+            # JSON encoding above, so compress them here before they are
+            # handed to the parent which may spill them to disk.
+            value = _CompressedReader(value, self.compress_level)
+        else:
             json_bytes = json.dumps(value).encode('utf-8')
             value = zlib.compress(json_bytes, self.compress_level)
         return super().store(value, read, key=key)
@@ -368,8 +373,46 @@ class JSONDisk(Disk):
     def fetch(self, mode, filename, value, read):
         data = super().fetch(mode, filename, value, read)
         if not read:
-            data = json.loads(zlib.decompress(data).decode('utf-8'))
+            try:
+                data = zlib.decompress(data)
+            except zlib.error:
+                # Values written by older releases through the streaming
+                # path were stored uncompressed. Read them as-is rather than
+                # failing, since they are already JSON-encoded bytes.
+                pass
+            data = json.loads(data.decode('utf-8'))
         return data
+
+
+class _CompressedReader:
+    """File-like wrapper streaming zlib-compressed bytes from a reader."""
+
+    def __init__(self, reader, compress_level):
+        self._reader = reader
+        self._compressobj = zlib.compressobj(compress_level)
+        self._buffer = b''
+        self._flushed = False
+
+    def read(self, size=-1):
+        if size is None or size < 0:
+            while not self._flushed:
+                self._feed()
+            result, self._buffer = self._buffer, b''
+        else:
+            while not self._buffer and not self._flushed:
+                self._feed()
+            result, self._buffer = self._buffer[:size], self._buffer[size:]
+
+        return result
+
+    def _feed(self):
+        chunk = self._reader.read(2**22)
+
+        if chunk:
+            self._buffer += self._compressobj.compress(chunk)
+        else:
+            self._buffer += self._compressobj.flush()
+            self._flushed = True
 
 
 class Timeout(Exception):
